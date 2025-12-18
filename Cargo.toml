@@ -1,0 +1,11 @@
+[package]
+name = "rust-dns-server"
+version = "0.1.0"
+edition = "2024"
+default-run = "rust-dns-server"
+
+[dependencies]
+bytes = "1.11.0"
+dashmap = "6.1.0"
+moka = { version = "0.12.11", features = ["future"] }
+tokio = { version = "1.48.0", features = ["full"] }
