@@ -33,11 +33,10 @@ fn main() {
         Ok((amt, _)) => {
             println!("Got response: {} bytes", amt);
             if amt > 4 {
-                let ip = &buf[amt-4..amt];
+                let ip = &buf[amt - 4..amt];
                 println!("IP received: {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
             }
-        },
+        }
         Err(e) => println!("No response from server: {}", e),
     }
-
 }

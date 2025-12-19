@@ -1,11 +1,13 @@
 use bytes::Bytes;
+use dashmap::DashMap;
+use moka::future::Cache;
+use rand::seq::SliceRandom;
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use dashmap::DashMap;
-use moka::future::Cache;
 use tokio::net::UdpSocket;
+use tokio::time::timeout;
 
 const DNS_BUFFER_SIZE: usize = 1232;
 const MAX_RPS: u32 = 10;
@@ -13,8 +15,13 @@ const CACHE_SIZE: usize = 20000;
 
 const RRL_BUCKET_SIZE: u8 = 5;
 const RRL_REFILL_RATE: f32 = 2.0;
-
-
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
+const UPSTREAM_DNS_SERVERS: &[&str] = &[
+    "1.1.1.1:53", // Cloudflare
+    "8.8.8.8:53", // Google
+    "9.9.9.9:53", // Quad9
+    "1.0.0.1:53", // Cloudflare Secondary
+];
 struct BytePacketBuffer {
     buf: [u8; DNS_BUFFER_SIZE],
     pos: usize,
@@ -175,6 +182,25 @@ impl DnsHeader {
 
         Ok(())
     }
+
+    fn set_rescode(&mut self, code: u8) {
+        self.rescode = code;
+    }
+
+    fn to_bytes(&self) -> [u8; 12] {
+        let mut bytes = [0u8; 12];
+        bytes[0] = (self.id >> 8) as u8;
+        bytes[1] = self.id as u8;
+
+        let mut flags: u16 = 0;
+        flags |= (self.response as u16) << 15;
+        flags |= (self.recursion_available as u16) << 7;
+        flags |= self.rescode as u16;
+
+        bytes[2] = (flags >> 8) as u8;
+        bytes[3] = flags as u8;
+        bytes
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -244,15 +270,13 @@ async fn main() -> std::io::Result<()> {
         blocklist_content
             .lines()
             .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
-            .map(|line| {
-                line.split('.')
-                    .rev()
-                    .collect::<Vec<&str>>()
-                    .join(".")
-            })
+            .map(|line| line.split('.').rev().collect::<Vec<&str>>().join("."))
             .collect::<HashSet<String>>(),
     );
-    println!("[INFO] Adblocker initialized with {} domains", blocklist.len());
+    println!(
+        "[INFO] Adblocker initialized with {} domains",
+        blocklist.len()
+    );
 
     let socket = Arc::new(UdpSocket::bind("0.0.0.0:2053").await?);
     println!("[INFO] DNS Server listening on :2053");
@@ -345,19 +369,18 @@ async fn handle_adblock(
     blocklist: Blocklist,
 ) -> std::io::Result<bool> {
     let clean_name = question_name.trim_end_matches('.');
-    let reversed_query = clean_name
-        .split('.')
-        .rev()
-        .collect::<Vec<&str>>()
-        .join(".");
+    let reversed_query = clean_name.split('.').rev().collect::<Vec<&str>>().join(".");
 
     for blocked_domain in blocklist.iter() {
         if reversed_query.starts_with(blocked_domain) {
-            println!("[INFO] BLOCKED: {} (Matched rule: {})", clean_name, blocked_domain);
+            println!(
+                "[INFO] BLOCKED: {} (Matched rule: {})",
+                clean_name, blocked_domain
+            );
 
             buffer.buf[2] |= 0x80; // QR = 1
             buffer.buf[3] |= 0x80; // RA = 1
-            buffer.buf[7] = 0x01;  // Answer RRs = 1
+            buffer.buf[7] = 0x01; // Answer RRs = 1
 
             let mut ptr = amt;
 
@@ -412,7 +435,9 @@ async fn handle_query(
         src,
         &question.name,
         blocklist,
-    ).await? {
+    )
+    .await?
+    {
         return Ok(());
     }
 
@@ -437,35 +462,52 @@ async fn handle_query(
         }
     }
 
-    println!("[INFO] Forwarding to 1.1.1.1 for {}...", question.name);
+    let upstream_server = *UPSTREAM_DNS_SERVERS
+        .choose(&mut rand::thread_rng())
+        .unwrap_or(&"1.1.1.1:53");
+
+    println!(
+        "[INFO] Forwarding to {} for {}...",
+        upstream_server, question.name
+    );
     let forward_socket = UdpSocket::bind("0.0.0.0:0").await?;
     forward_socket
-        .send_to(&packet_data, "1.1.1.1:53")
+        .send_to(&packet_data, upstream_server)
         .await?;
 
     let mut res_buffer = [0; DNS_BUFFER_SIZE];
-    let timeout = tokio::time::sleep(Duration::from_secs(2));
-    tokio::select! {
-        res = forward_socket.recv_from(&mut res_buffer) => {
-            match res {
-                Ok((res_amt, _)) => {
-                    if !check_rrl(rrl, src.ip()).await {                        println!("[WARN] RRL DROP: Dropping response to {} to prevent amplification.", src.ip());
-                        return Ok(());
-                    }
 
-                    println!("[INFO] Got {} bytes from Cloudflare", res_amt);
-                    let entry = CacheEntry {
-                        packet: res_buffer[..res_amt].to_vec(),
-                        expires_at: Instant::now() + Duration::from_secs(10),
-                    };
-                    cache.insert(key, entry).await;
-                    socket.send_to(&res_buffer[..res_amt], src).await?;
-                }
-                Err(e) => println!("[ERROR] Failed to receive from Cloudflare: {}", e),
+    match timeout(UPSTREAM_TIMEOUT, forward_socket.recv_from(&mut res_buffer)).await {
+        Ok(Ok((res_amt, _))) => {
+            if !src.ip().is_loopback() && !check_rrl(rrl, src.ip()).await {
+                println!(
+                    "[WARN] RRL DROP: Dropping response to {} to prevent amplification.",
+                    src.ip()
+                );
+                return Ok(());
             }
+
+            println!("[INFO] Got {} bytes from {}", res_amt, upstream_server);
+            let entry = CacheEntry {
+                packet: res_buffer[..res_amt].to_vec(),
+                expires_at: Instant::now() + Duration::from_secs(10),
+            };
+            cache.insert(key, entry).await;
+            socket.send_to(&res_buffer[..res_amt], src).await?;
         }
-        _ = timeout => {
-            println!("[ERROR] Upstream server 1.1.1.1 didn't reply in time.");
+        Ok(Err(e)) => {
+            println!("[ERROR] Failed to receive from upstream: {}", e);
+        }
+        Err(_) => {
+            println!(
+                "[ERROR] Upstream server {} didn't reply in time.",
+                upstream_server
+            );
+            header.response = true;
+            header.set_rescode(2); // SERVFAIL
+            let mut response_buf = BytePacketBuffer::new();
+            response_buf.buf[..12].copy_from_slice(&header.to_bytes());
+            socket.send_to(&response_buf.buf[..12], src).await?;
         }
     }
 
